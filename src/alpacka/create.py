@@ -1,7 +1,8 @@
 """New-project creation logic (headless — UI lives separately).
 
 Steps:
-  1. Create the project folder.
+  1. Create the project folder — or, with `existing_folder`, use one that's
+     already there (typically a fresh clone of an empty repo).
   2. Copy the template .toe into it with the chosen name.
   3. Write a fresh alpacka.yml (AcroCore fills kind_data.touchdesigner.td_version on first save for TD projects).
   4. Optionally `git init`.
@@ -13,6 +14,7 @@ the project. The launcher doesn't duplicate that work.
 """
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -84,6 +86,13 @@ class CreateOptions:
     # Concrete values: "console" / "inline" / "none". Persisted only when
     # explicitly set so default-using projects keep alpacka.yml minimal.
     output_mode: str = ""
+    # Set the project up inside this folder instead of creating
+    # `parent_folder / name` (`parent_folder` is then ignored). Meant for a
+    # fresh clone of an empty repo: the folder must exist and must not be
+    # an ALPACKA project yet (that's Add Existing). Nothing already in it
+    # is overwritten, a git repo it already has is kept as is (no init, no
+    # remote), and a failed create removes only what ALPACKA added.
+    existing_folder: Path | None = None
 
 
 @dataclass
@@ -91,6 +100,143 @@ class CreateResult:
     row_id: int
     project: project.Project
     should_launch: bool = False
+
+
+# What a freshly created repo can hold before any project is in it: git
+# metadata, the README / LICENSE / .gitignore a host like GitHub offers to
+# add, and OS litter. Anything else in a folder is listed back to the user
+# before a project is set up inside it.
+_BOILERPLATE_NAMES = {
+    ".git",
+    ".github",
+    ".gitignore",
+    ".gitattributes",
+    ".ds_store",
+    "thumbs.db",
+    "desktop.ini",
+}
+_BOILERPLATE_PREFIXES = ("readme", "license", "licence", "copying")
+
+
+@dataclass
+class ExistingFolderInfo:
+    """What `inspect_existing_folder` found in a folder (Qt-free, for the UI)."""
+
+    folder: Path
+    exists: bool = False
+    # Already has an alpacka.yml — Add Existing's job, not New Project's.
+    is_project: bool = False
+    has_git: bool = False
+    # `remote.origin.url`, credentials stripped; "" if none or unreadable.
+    origin_url: str = ""
+    # Top-level names beyond repo boilerplate (see _BOILERPLATE_NAMES).
+    other_entries: list[str] = field(default_factory=list)
+
+    @property
+    def looks_empty(self) -> bool:
+        """Exists, isn't a project, and holds nothing but repo boilerplate."""
+        return self.exists and not self.is_project and not self.other_entries
+
+
+def inspect_existing_folder(folder: Path) -> ExistingFolderInfo:
+    """Describe a folder a project might be set up in. Never raises."""
+    folder = Path(folder)
+    info = ExistingFolderInfo(folder=folder)
+    if not folder.is_dir():
+        return info
+    info.exists = True
+    info.is_project = (folder / project.PROJECT_INFO_FILENAME).is_file()
+    try:
+        names = sorted((e.name for e in folder.iterdir()), key=str.lower)
+    except OSError:
+        names = []
+    for name in names:
+        if name == ".git":
+            info.has_git = True
+        elif not _is_boilerplate(name):
+            info.other_entries.append(name)
+    if info.has_git:
+        info.origin_url = _read_origin_url(folder / ".git")
+    return info
+
+
+def _is_boilerplate(name: str) -> bool:
+    lower = name.lower()
+    return lower in _BOILERPLATE_NAMES or lower.startswith(_BOILERPLATE_PREFIXES)
+
+
+_ORIGIN_SECTION = re.compile(r'^\[\s*remote\s+"origin"\s*\]$')
+_URL_USERINFO = re.compile(r"(://)[^/@]+@")
+
+
+def _read_origin_url(git_dir: Path) -> str:
+    """`remote.origin.url` from a repo's config file, or "".
+
+    Read straight from `.git/config` rather than running git: it's called
+    from the UI as the user types a path. A `.git` *file* (worktree,
+    submodule) has no config beside it and reads as "". Any user:token in
+    the URL is dropped — this is for display.
+    """
+    try:
+        text = (git_dir / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    in_origin = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            in_origin = bool(_ORIGIN_SECTION.match(line))
+            continue
+        if in_origin:
+            key, sep, value = line.partition("=")
+            if sep and key.strip().lower() == "url":
+                return _URL_USERINFO.sub(r"\1", value.strip().strip('"'))
+    return ""
+
+
+@dataclass
+class _Rollback:
+    """Undo a failed create.
+
+    A folder ALPACKA made is removed whole. In a folder that was already
+    there (`keep` = its top-level names before the create), only the
+    entries ALPACKA added go, and a `.gitignore` the bootstrap extended is
+    put back as it was. The folder, its `.git` and the user's files stay.
+    """
+
+    folder: Path
+    keep: frozenset[str] | None = None  # None = ALPACKA made the folder
+    gitignore: bytes | None = None
+
+    def __call__(self) -> None:
+        if self.keep is None:
+            try:
+                shutil.rmtree(self.folder)
+            except OSError:
+                pass
+            return
+        try:
+            entries = list(self.folder.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name in self.keep:
+                continue
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            except OSError:
+                pass
+        if self.gitignore is not None:
+            target = self.folder / ".gitignore"
+            try:
+                if target.is_file() and not target.is_symlink():
+                    if target.read_bytes() != self.gitignore:
+                        target.write_bytes(self.gitignore)
+            except OSError:
+                pass
 
 
 def create_project(opts: CreateOptions) -> CreateResult:
@@ -108,11 +254,35 @@ def create_project(opts: CreateOptions) -> CreateResult:
                 f"Template source file is missing: {tmpl.toe_path or '(unset)'}"
             )
 
-    project_folder = opts.parent_folder / opts.name
-    if project_folder.exists():
-        raise CreateError(f"Folder already exists: {project_folder}")
+    toe_filename = ""
+    if opts.kind == "touchdesigner" and tmpl is not None:
+        toe_filename = f"{opts.name}.toe"
 
-    project_folder.mkdir(parents=True, exist_ok=False)
+    if opts.existing_folder is not None:
+        project_folder = Path(opts.existing_folder).resolve()
+        _check_existing_folder(project_folder, toe_filename)
+        gitignore = project_folder / ".gitignore"
+        try:
+            rollback = _Rollback(
+                project_folder,
+                keep=frozenset(e.name for e in project_folder.iterdir()),
+                gitignore=(
+                    gitignore.read_bytes()
+                    if gitignore.is_file() and not gitignore.is_symlink()
+                    else None
+                ),
+            )
+        except OSError as exc:
+            raise CreateError(f"Could not read {project_folder}: {exc}") from exc
+    else:
+        project_folder = opts.parent_folder / opts.name
+        if project_folder.exists():
+            raise CreateError(f"Folder already exists: {project_folder}")
+        project_folder.mkdir(parents=True, exist_ok=False)
+        rollback = _Rollback(project_folder)
+    # Top-level names that were there before this create. Copies never
+    # overwrite them, and a git repo among them is left alone.
+    keep = rollback.keep or frozenset()
 
     # Load the template's config up-front so we can use its `kind_data:`
     # to seed the new project's alpacka.yml. Subsequent stages (scaffold,
@@ -124,16 +294,14 @@ def create_project(opts: CreateOptions) -> CreateResult:
                 Path(tmpl.toe_path), trusted=bool(tmpl.builtin)
             )
         except template_apply.TemplateConfigError as exc:
-            _rollback_folder(project_folder)
+            rollback()
             raise CreateError(f"Template load failed: {exc}") from exc
 
-    toe_filename = ""
-    if opts.kind == "touchdesigner" and tmpl is not None:
-        toe_filename = f"{opts.name}.toe"
+    if toe_filename:
         try:
             shutil.copyfile(tmpl.toe_path, project_folder / toe_filename)
         except OSError as exc:
-            _rollback_folder(project_folder)
+            rollback()
             raise CreateError(f"Failed to copy template: {exc}") from exc
 
     try:
@@ -165,11 +333,12 @@ def create_project(opts: CreateOptions) -> CreateResult:
                     target.setdefault(key, value)
         project.save(proj)
     except OSError as exc:
-        _rollback_folder(project_folder)
+        rollback()
         raise CreateError(f"Failed to write alpacka.yml: {exc}") from exc
 
-    # Universal bootstrap — baseline .gitignore always; per-kind folder
-    # list comes from the kind handler.
+    # Universal bootstrap — baseline .gitignore always (merged into one
+    # the folder already has); per-kind folder list comes from the kind
+    # handler.
     try:
         universal_bootstrap.apply(
             project_folder,
@@ -177,7 +346,7 @@ def create_project(opts: CreateOptions) -> CreateResult:
             kind=opts.kind,
         )
     except OSError as exc:
-        _rollback_folder(project_folder)
+        rollback()
         raise CreateError(f"Universal bootstrap failed: {exc}") from exc
 
     # Template-specific actions via template.yml if present. Only applies
@@ -191,10 +360,10 @@ def create_project(opts: CreateOptions) -> CreateResult:
             try:
                 _run_scaffold(config.scaffold, project_folder, opts)
             except CreateError:
-                _rollback_folder(project_folder)
+                rollback()
                 raise
             except Exception as exc:  # noqa: BLE001
-                _rollback_folder(project_folder)
+                rollback()
                 raise CreateError(f"Scaffold failed: {exc}") from exc
 
         if config is not None:
@@ -205,9 +374,9 @@ def create_project(opts: CreateOptions) -> CreateResult:
                     toe_file=toe_filename,
                     variables=dict(opts.variables),
                 )
-                template_apply.apply(config, project_folder, context)
+                template_apply.apply(config, project_folder, context, keep=keep)
             except (template_apply.TemplateConfigError, OSError) as exc:
-                _rollback_folder(project_folder)
+                rollback()
                 raise CreateError(f"Template apply failed: {exc}") from exc
         elif opts.kind != "touchdesigner":
             # Sourceless-or-yml-less folder template: copy the source tree
@@ -217,9 +386,9 @@ def create_project(opts: CreateOptions) -> CreateResult:
             src = Path(tmpl.toe_path)
             if src.is_dir():
                 try:
-                    _copytree_into(src, project_folder)
+                    _copytree_into(src, project_folder, keep=keep)
                 except OSError as exc:
-                    _rollback_folder(project_folder)
+                    rollback()
                     raise CreateError(
                         f"Failed to copy template folder: {exc}"
                     ) from exc
@@ -240,7 +409,10 @@ def create_project(opts: CreateOptions) -> CreateResult:
     if opts.create_readme:
         _write_readme(project_folder, opts)
 
-    if opts.init_git:
+    # A repo the folder came with (a clone) is used as is. Checked against
+    # what was there *before* the create: a scaffolder that ran `git init`
+    # itself (create-next-app does) still gets the remote added.
+    if opts.init_git and ".git" not in keep:
         _git_init(project_folder)
         if opts.git_remote_url:
             _git_add_remote(project_folder, opts.git_remote_url)
@@ -264,7 +436,9 @@ def _ignore_symlinks(directory: str, names: list[str]) -> set[str]:
     return {n for n in names if (Path(directory) / n).is_symlink()}
 
 
-def _copytree_into(src: Path, dst: Path) -> None:
+def _copytree_into(
+    src: Path, dst: Path, *, keep: frozenset[str] = frozenset()
+) -> None:
     """Recursive copy of `src`'s contents into `dst`.
 
     Skips the template's own ``template.yml`` (defensive — normally this
@@ -272,6 +446,12 @@ def _copytree_into(src: Path, dst: Path) -> None:
     after pointing the launcher at a folder). Everything else is copied
     verbatim; ALPACKA's own alpacka.yml (already written before this
     fires) stays intact via ``dirs_exist_ok=True``.
+
+    `keep` names top-level entries that were in `dst` before the create
+    started (an existing folder). Those are never overwritten: a kept file
+    is skipped, and a kept folder only gains files it doesn't have yet.
+    What ALPACKA itself wrote earlier (the baseline `.gitignore`) can still
+    be replaced by the template's copy, as it always could.
     """
     for entry in src.iterdir():
         # A template never brings its own per-machine overrides, and
@@ -283,13 +463,45 @@ def _copytree_into(src: Path, dst: Path) -> None:
             continue
         target = dst / entry.name
         if entry.is_dir():
-            shutil.copytree(entry, target, dirs_exist_ok=True, ignore=_ignore_symlinks)
+            if entry.name in keep:
+                _merge_tree_no_clobber(entry, target)
+            else:
+                shutil.copytree(
+                    entry, target, dirs_exist_ok=True, ignore=_ignore_symlinks
+                )
         else:
             # Do not clobber alpacka.yml — it was written by create.py
             # with the project's own metadata before this branch fires.
             if target.name == "alpacka.yml" and target.is_file():
                 continue
+            if entry.name in keep:
+                continue
             shutil.copyfile(entry, target)
+
+
+def _merge_tree_no_clobber(src: Path, dst: Path) -> None:
+    """Copy files from `src` into `dst` that `dst` doesn't already have.
+
+    `dst` is a folder the user already had, so a symlink anywhere on the
+    way in (the folder itself or a subfolder) is not followed out of it.
+    """
+    if dst.is_symlink() or not dst.is_dir():
+        return
+    src_root = src.resolve()
+    dst_root = dst.resolve()
+    for src_file in src.rglob("*"):
+        if src_file.is_symlink() or not src_file.is_file():
+            continue
+        if src_root not in src_file.resolve().parents:
+            continue
+        dst_file = dst / src_file.relative_to(src)
+        if dst_file.exists() or dst_file.is_symlink():
+            continue
+        parent = dst_file.parent.resolve()
+        if parent != dst_root and dst_root not in parent.parents:
+            continue
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_file, dst_file)
 
 
 def _run_install_steps(
@@ -376,7 +588,15 @@ def _write_readme(project_folder: Path, opts: CreateOptions) -> None:
     user has to delete before writing their own.
     """
     readme_path = project_folder / "README.md"
-    if readme_path.exists():
+    # Any README the folder already has (README.md, README, readme.txt —
+    # a repo host's, or a scaffolder's) wins. A dangling README.md symlink
+    # counts too, so the write can't follow it out of the folder.
+    try:
+        if any(e.name.lower().startswith("readme") for e in project_folder.iterdir()):
+            return
+    except OSError:
+        return
+    if readme_path.exists() or readme_path.is_symlink():
         return
     lines = [f"# {opts.name}", ""]
     if opts.description:
@@ -392,14 +612,35 @@ def _validate(opts: CreateOptions) -> None:
         raise CreateError(
             f"Project name contains illegal characters: {''.join(sorted(set(opts.name) & illegal))}"
         )
-    if not opts.parent_folder:
-        raise CreateError("Parent folder is required.")
-    if not opts.parent_folder.is_dir():
-        raise CreateError(f"Parent folder does not exist: {opts.parent_folder}")
+    if opts.existing_folder is None:
+        if not opts.parent_folder:
+            raise CreateError("Parent folder is required.")
+        if not opts.parent_folder.is_dir():
+            raise CreateError(f"Parent folder does not exist: {opts.parent_folder}")
     # Only touchdesigner projects require a template (they need the .toe
     # file to launch). Other kinds can start from a blank folder.
     if opts.kind == "touchdesigner" and not opts.template_name:
         raise CreateError("Template is required for TouchDesigner projects.")
+
+
+def _check_existing_folder(folder: Path, toe_filename: str) -> None:
+    """Refuse an existing folder before anything is written into it."""
+    if not folder.is_dir():
+        raise CreateError(f"Folder does not exist: {folder}")
+    if (folder / project.PROJECT_INFO_FILENAME).exists():
+        raise CreateError(
+            f"{folder} is already an ALPACKA project. "
+            "Use Add Existing to bring it into the library."
+        )
+    if toe_filename:
+        toe = folder / toe_filename
+        if toe.exists() or toe.is_symlink():
+            raise CreateError(
+                f"{toe} already exists. Pick another project name, "
+                "or use Add Existing to import that file."
+            )
+    if library.is_registered(folder):
+        raise CreateError(f"{folder} is already in the library.")
 
 
 def _git_init(folder: Path) -> None:
@@ -451,11 +692,4 @@ def _git_add_remote(folder: Path, url: str) -> None:
             timeout=30,
         )
     except (FileNotFoundError, subprocess.SubprocessError):
-        pass
-
-
-def _rollback_folder(folder: Path) -> None:
-    try:
-        shutil.rmtree(folder)
-    except OSError:
         pass

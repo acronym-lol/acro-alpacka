@@ -431,11 +431,19 @@ class MainWindow(QMainWindow):
             self.sidebar_tree.select_library_root()
         self.library_view.refresh()
 
-    def _on_new_project(self) -> None:
-        """Switch the content stack to the full-page New Project view."""
+    def _on_new_project(
+        self, existing_folder: Path | None = None, kind: str | None = None
+    ) -> None:
+        """Switch the content stack to the full-page New Project view.
+
+        `existing_folder` opens it set up to create the project inside
+        that folder (Add Existing's "Start a New Project Here").
+        """
         # Refresh settings in case the user added a TD install right before clicking.
         self.settings = settings.load()
-        self.new_project_view.reset(self.settings)
+        self.new_project_view.reset(
+            self.settings, existing_folder=existing_folder, kind=kind
+        )
         self.stack.setCurrentWidget(self.new_project_view)
 
     def _on_new_project_created(self, result) -> None:
@@ -471,6 +479,11 @@ class MainWindow(QMainWindow):
             self.sidebar_tree.rebuild()
             self.library_view.refresh()
             self.sidebar_tree.select_library_root()
+        elif dialog.start_new_in is not None:
+            # An empty folder (a fresh clone): create the project in it.
+            self._on_new_project(
+                existing_folder=dialog.start_new_in, kind=dialog.start_new_kind
+            )
 
     def _on_settings_changed(self) -> None:
         self.settings = self.settings_view.current_settings

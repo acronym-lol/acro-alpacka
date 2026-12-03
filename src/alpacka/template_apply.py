@@ -36,6 +36,8 @@ from typing import Any
 
 import yaml
 
+from . import gitignore
+
 
 class TemplateConfigError(RuntimeError):
     """Raised when a template.yml is malformed or references missing files."""
@@ -370,15 +372,35 @@ def apply(
     config: TemplateConfig,
     project_folder: Path,
     context: ApplyContext,
+    *,
+    keep: frozenset[str] = frozenset(),
 ) -> None:
-    """Execute all declared actions of a `TemplateConfig`."""
+    """Execute all declared actions of a `TemplateConfig`.
+
+    `keep` names top-level entries the folder had before the create
+    started (a project set up in an existing folder, e.g. a fresh clone).
+    Files under them are the user's, so ``overwrite: true`` doesn't apply
+    to them: an existing one is skipped — except a `.gitignore`, which
+    gains the template's missing patterns instead.
+    """
     project_folder = Path(project_folder)
     project_folder.mkdir(parents=True, exist_ok=True)
 
     _mkdir_folders(config, project_folder)
     resolved_subs = _resolve_substitutions(config.substitutions, context)
-    _copy_files(config, project_folder, resolved_subs)
-    _copy_trees(config, project_folder)
+    _copy_files(config, project_folder, resolved_subs, keep)
+    _copy_trees(config, project_folder, keep)
+
+
+def _is_kept(project_folder: Path, dst: Path, keep: frozenset[str]) -> bool:
+    """True if `dst` sits under a top-level entry named in `keep`."""
+    if not keep:
+        return False
+    try:
+        rel = dst.relative_to(Path(project_folder).resolve())
+    except ValueError:
+        return False
+    return bool(rel.parts) and rel.parts[0] in keep
 
 
 def _inside(base: Path, rel: str | Path, what: str) -> Path:
@@ -413,10 +435,18 @@ def _copy_files(
     config: TemplateConfig,
     project_folder: Path,
     resolved_subs: dict[str, str],
+    keep: frozenset[str] = frozenset(),
 ) -> None:
     for entry in config.files:
         src = _resolve_src(config, entry.src)
         dst = _inside(project_folder, entry.dst, "files: dst")
+        if dst.exists() and _is_kept(project_folder, dst, keep):
+            if dst.name == ".gitignore" and src.is_file():
+                text = src.read_text(encoding="utf-8")
+                if entry.substitute:
+                    text = _apply_substitutions(text, resolved_subs)
+                gitignore.merge_into(dst, text)
+            continue
         if dst.exists() and not entry.overwrite:
             continue
         if not src.is_file():
@@ -432,7 +462,11 @@ def _copy_files(
             shutil.copyfile(src, dst)
 
 
-def _copy_trees(config: TemplateConfig, project_folder: Path) -> None:
+def _copy_trees(
+    config: TemplateConfig,
+    project_folder: Path,
+    keep: frozenset[str] = frozenset(),
+) -> None:
     """Recursively merge each `trees:` entry into the project folder.
 
     Walks `src` file-by-file and copies into `dst`, skipping individual
@@ -459,7 +493,9 @@ def _copy_trees(config: TemplateConfig, project_folder: Path) -> None:
             if src not in src_file.resolve().parents:
                 continue
             dst_file = _inside(dst_root, src_file.relative_to(src), "trees: dst")
-            if dst_file.exists() and not entry.overwrite:
+            if dst_file.exists() and (
+                not entry.overwrite or _is_kept(project_folder, dst_file, keep)
+            ):
                 continue
             _no_symlink(dst_file, "trees: dst")
             dst_file.parent.mkdir(parents=True, exist_ok=True)

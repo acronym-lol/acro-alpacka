@@ -49,6 +49,16 @@ def add(path: Path) -> int:
         return cursor.lastrowid
 
 
+def is_registered(path: Path) -> bool:
+    """True if `path` is already a library entry (same resolution as `add`)."""
+    path = Path(path).resolve()
+    with db.connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM projects WHERE path = ?", (str(path),)
+        ).fetchone()
+    return row is not None
+
+
 def remove(row_id: int) -> None:
     """Remove a project from the library. Disk state is never touched."""
     with db.connection() as conn:
