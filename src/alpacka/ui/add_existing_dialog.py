@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import add_existing, kinds, project
+from .. import add_existing, create, kinds, project
 from . import frameless
 from .frameless import FramelessDialog
 from .tag_picker_dialog import TagChipBar, TagPickerDialog
@@ -29,11 +29,33 @@ class AddExistingDialog(FramelessDialog):
         self._row_id: int | None = None
         self._candidates: list[str] = []
         self._detection_suppressed = False
+        # True when the picked folder holds nothing but repo boilerplate
+        # (a fresh clone of an empty repo) — offered to New Project instead.
+        self._folder_empty = False
+        # True once the user picks a type themselves for the current folder.
+        # Only then does "Start a New Project Here" carry it over: for an
+        # empty folder the auto-detected type is just the Generic fallback.
+        self._kind_picked = False
+        self._start_new_in: Path | None = None
+        self._start_new_kind: str | None = None
         self._build_ui()
 
     @property
     def result_row_id(self) -> int | None:
         return self._row_id
+
+    @property
+    def start_new_in(self) -> Path | None:
+        """Set when the user chose to start a new project in the picked
+        (empty) folder instead of importing it. The dialog is rejected in
+        that case; the caller opens New Project on this folder."""
+        return self._start_new_in
+
+    @property
+    def start_new_kind(self) -> str | None:
+        """The project type the user picked in the dialog, if they picked
+        one, when `start_new_in` is set. None = New Project's default."""
+        return self._start_new_kind
 
     def _build_ui(self) -> None:
         layout = self.content_layout
@@ -83,6 +105,17 @@ class AddExistingDialog(FramelessDialog):
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 
+        # Shown for an empty folder (a fresh clone): there's nothing to
+        # import yet, so offer to create the project in it instead.
+        self.new_here_btn = QPushButton("Start a New Project Here...")
+        self.new_here_btn.setVisible(False)
+        self.new_here_btn.clicked.connect(lambda _=False: self._on_start_new_here())
+        new_here_row = QHBoxLayout()
+        new_here_row.setContentsMargins(0, 0, 0, 0)
+        new_here_row.addWidget(self.new_here_btn)
+        new_here_row.addStretch(1)
+        layout.addLayout(new_here_row)
+
         tag_form = QFormLayout()
         tag_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         self.tag_bar = TagChipBar()
@@ -114,7 +147,10 @@ class AddExistingDialog(FramelessDialog):
         self.add_btn.setEnabled(False)
         self.status_label.setText("")
         self.signals_label.setText("")
+        self.new_here_btn.setVisible(False)
         self._candidates = []
+        self._folder_empty = False
+        self._kind_picked = False
 
         folder_str = self.folder_edit.text().strip()
         if not folder_str:
@@ -124,6 +160,7 @@ class AddExistingDialog(FramelessDialog):
         if not folder.is_dir():
             self.tag_bar.set_tags([])
             return
+        self._folder_empty = create.inspect_existing_folder(folder).looks_empty
 
         # Auto-detect kind across all registered handlers.
         ranked = kinds.detect_kind(folder)
@@ -156,6 +193,7 @@ class AddExistingDialog(FramelessDialog):
     def _on_kind_override(self) -> None:
         if self._detection_suppressed:
             return
+        self._kind_picked = True
         folder_str = self.folder_edit.text().strip()
         if folder_str and Path(folder_str).is_dir():
             self._refresh_for_kind(Path(folder_str))
@@ -165,6 +203,7 @@ class AddExistingDialog(FramelessDialog):
         kind_name = self.kind_combo.currentData() or kinds.default_kind()
         self.toe_combo.clear()
         self.toe_combo.setVisible(False)
+        self.new_here_btn.setVisible(self._folder_empty)
 
         if kind_name == kinds.default_kind():
             try:
@@ -174,9 +213,15 @@ class AddExistingDialog(FramelessDialog):
                 self.add_btn.setEnabled(False)
                 return
             if not scan.candidate_toes:
-                self.status_label.setText(
-                    "⚠ No .toe file found (auto-numbered backups are ignored)."
-                )
+                if self._folder_empty:
+                    self.status_label.setText(
+                        "This folder has no project in it yet (a fresh clone?). "
+                        "Start a new project here instead."
+                    )
+                else:
+                    self.status_label.setText(
+                        "⚠ No .toe file found (auto-numbered backups are ignored)."
+                    )
                 self.add_btn.setEnabled(False)
                 return
             self._candidates = [str(t) for t in scan.candidate_toes]
@@ -192,10 +237,16 @@ class AddExistingDialog(FramelessDialog):
                 self._update_alternates_hint()
         else:
             self._candidates = []
-            self.status_label.setText(
+            status = (
                 f"Will import: {folder} as a "
                 f"{kinds.get(kind_name).display_name} project"
             )
+            if self._folder_empty:
+                status += (
+                    "\nThe folder is empty, so this only adds an alpacka.yml. "
+                    "To start from a template, start a new project here instead."
+                )
+            self.status_label.setText(status)
 
         self.add_btn.setEnabled(True)
 
@@ -217,6 +268,16 @@ class AddExistingDialog(FramelessDialog):
         result = TagPickerDialog.pick(self, self.tag_bar.tags())
         if result is not None:
             self.tag_bar.set_tags(result)
+
+    def _on_start_new_here(self) -> None:
+        folder_str = self.folder_edit.text().strip()
+        if not folder_str or not Path(folder_str).is_dir():
+            return
+        self._start_new_in = Path(folder_str)
+        self._start_new_kind = (
+            (self.kind_combo.currentData() or None) if self._kind_picked else None
+        )
+        self.reject()
 
     def _on_add(self) -> None:
         folder = Path(self.folder_edit.text().strip())

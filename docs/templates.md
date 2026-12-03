@@ -35,6 +35,12 @@ Every new project, regardless of template, gets:
 
 Can be toggled via the "Create basic folder structure" checkbox in the New Project dialog.
 
+When the project is set up in a folder that already has a `.gitignore` (see [Start a project in a folder you already have](getting-started.md#start-a-project-in-a-folder-you-already-have)), the baseline patterns it lacks are appended under `# Added by ALPACKA` instead of being skipped.
+
+### Existing folders and `overwrite: true`
+
+`overwrite: true` replaces files written earlier in the same create, such as the baseline `.gitignore` or a scaffolder's `package.json`. It never replaces a file the folder already had before the create started. Such files are skipped, with one exception: a template `.gitignore` aimed at an existing `.gitignore` has its missing patterns merged in. This applies to `files:`, `trees:` and folder templates alike.
+
 ## `template.yml` schema (v1)
 
 ```yaml

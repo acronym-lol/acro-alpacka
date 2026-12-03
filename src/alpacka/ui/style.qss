@@ -576,6 +576,19 @@ QCheckBox::indicator:disabled {
     background-color: #1F2222;
 }
 
+/* New Project location panel — boxes the new-vs-existing folder radios
+ * with the folder field and path preview they control. Recessed well so
+ * it reads as one unit inside the form. */
+#locationPanel {
+    background-color: #141312;      /* gray-05 */
+    border: 1px solid #3E3A36;      /* gray-30 */
+    border-radius: 4px;
+}
+
+#locationPanel QLabel {
+    background: transparent;
+}
+
 /* Settings page — scrolls since the TouchDesigner Preferences section. */
 #settingsScroll,
 #settingsContent {
@@ -651,6 +664,36 @@ QCheckBox::indicator:checked {
     background: #FDCF00;
     border-color: #FDCF00;
     image: url({ICONS}/check-x.svg);
+}
+
+/* Radio buttons — same palette as checkboxes, round, with a MARIGOLD
+ * dot when selected. */
+QRadioButton {
+    spacing: 8px;
+    color: #BEB7AF;                 /* HAZY */
+    background: transparent;
+}
+
+QRadioButton:checked {
+    color: #ECECEC;                 /* A_WHITE */
+}
+
+QRadioButton::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid #6E6860;
+    border-radius: 8px;
+    background: #0C0C0C;
+}
+
+QRadioButton::indicator:hover {
+    border-color: #FDCF00;
+}
+
+QRadioButton::indicator:checked {
+    border-color: #FDCF00;
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 #FDCF00, stop:0.45 #FDCF00, stop:0.55 #0C0C0C, stop:1 #0C0C0C);
 }
 
 QProgressBar {
