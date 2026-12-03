@@ -57,6 +57,14 @@ _OUTPUT_MODE_LABELS = {
     "none": "None",
 }
 
+# Where the project goes: a new folder made inside a parent folder, or a
+# folder that already exists (typically a fresh clone of an empty repo).
+_LOCATION_NEW = "new"
+_LOCATION_EXISTING = "existing"
+
+# How many of an existing folder's other entries the preview names.
+_PREVIEW_ENTRY_LIMIT = 5
+
 
 def _scaffold_labels(argv: list[str], tmpl) -> tuple[str, str]:
     """Pick a title + heading for the scaffold progress dialog.
@@ -95,6 +103,19 @@ class NewProjectView(QWidget):
         # Variable name → (decl, widget, source) map for submit-time value
         # collection. Rebuilt every time the template combo changes.
         self._variable_inputs: dict[str, tuple[object, QWidget, str]] = {}
+        # The folder field means "parent folder" for a new folder and "the
+        # project folder" for an existing one; each location keeps its own
+        # text so switching back and forth doesn't lose either.
+        self._folder_texts: dict[str, str] = {
+            _LOCATION_NEW: "",
+            _LOCATION_EXISTING: "",
+        }
+        self._location = _LOCATION_NEW
+        # What's in the picked existing folder (refreshed as it changes).
+        self._existing_info: create.ExistingFolderInfo | None = None
+        # The name last filled in from an existing folder's name, so a
+        # name the user typed themselves is never replaced.
+        self._auto_name = ""
 
         self._build_chrome()
 
@@ -102,14 +123,32 @@ class NewProjectView(QWidget):
     # Public API
     # ------------------------------------------------------------------
 
-    def reset(self, app_settings: settings.Settings) -> None:
-        """Reinitialize the form for a fresh run."""
+    def reset(
+        self,
+        app_settings: settings.Settings,
+        *,
+        existing_folder: Path | None = None,
+        kind: str | None = None,
+    ) -> None:
+        """Reinitialize the form for a fresh run.
+
+        `existing_folder` opens the form set up to create the project
+        inside that folder (Add Existing hands an empty folder over this
+        way); `kind` preselects the project type.
+        """
         self._app_settings = app_settings
         self.name_edit.clear()
+        self._auto_name = ""
         # Pre-fill the parent folder from settings if the user set one;
         # they can still browse to override per-project. Empty string =
         # "no default" (existing behavior).
-        self.folder_edit.setText(app_settings.default_parent_folder or "")
+        self._folder_texts = {
+            _LOCATION_NEW: app_settings.default_parent_folder or "",
+            _LOCATION_EXISTING: str(existing_folder) if existing_folder else "",
+        }
+        self._set_location(
+            _LOCATION_EXISTING if existing_folder is not None else _LOCATION_NEW
+        )
         self.description_edit.clear()
         self.tag_bar.set_tags([])
         self.folders_check.setChecked(True)
@@ -118,9 +157,11 @@ class NewProjectView(QWidget):
         self.git_check.setChecked(True)
         self.git_remote_edit.clear()
         # Default kind → touchdesigner (if available).
-        td_idx = self.kind_combo.findData(kinds.default_kind())
-        if td_idx >= 0:
-            self.kind_combo.setCurrentIndex(td_idx)
+        kind_idx = self.kind_combo.findData(kind or kinds.default_kind())
+        if kind_idx < 0:
+            kind_idx = self.kind_combo.findData(kinds.default_kind())
+        if kind_idx >= 0:
+            self.kind_combo.setCurrentIndex(kind_idx)
         self._load_installs(app_settings)
         self._on_kind_changed()  # repopulates templates + variables
         self._update_preview()
@@ -200,18 +241,28 @@ class NewProjectView(QWidget):
         self.name_edit.textChanged.connect(self._update_preview)
         form.addRow("Name:", self.name_edit)
 
+        self.location_combo = QComboBox()
+        self.location_combo.setMinimumWidth(280)
+        self.location_combo.addItem("New folder inside a parent folder", _LOCATION_NEW)
+        self.location_combo.addItem(
+            "Existing folder (e.g. a repo you just cloned)", _LOCATION_EXISTING
+        )
+        self.location_combo.currentIndexChanged.connect(self._on_location_changed)
+        form.addRow("Location:", self.location_combo)
+
         folder_row = QWidget()
         folder_layout = QHBoxLayout(folder_row)
         folder_layout.setContentsMargins(0, 0, 0, 0)
         folder_layout.setSpacing(6)
         self.folder_edit = QLineEdit()
         self.folder_edit.setPlaceholderText("Choose parent folder...")
-        self.folder_edit.textChanged.connect(self._update_preview)
+        self.folder_edit.textChanged.connect(self._on_folder_changed)
         folder_layout.addWidget(self.folder_edit, stretch=1)
         browse = QPushButton("Browse...")
         browse.clicked.connect(self._browse_folder)
         folder_layout.addWidget(browse)
-        form.addRow("Parent folder:", folder_row)
+        self.folder_label = QLabel("Parent folder:")
+        form.addRow(self.folder_label, folder_row)
 
         self.preview_label = QLabel()
         self.preview_label.setObjectName("pathPreview")
@@ -378,6 +429,15 @@ class NewProjectView(QWidget):
         remote_layout.addWidget(self.git_remote_edit, stretch=1)
         box.addWidget(self.git_remote_row)
 
+        # Replaces the two git controls above when the project goes into
+        # an existing folder that's already a repo (a clone): ALPACKA
+        # leaves that repo as it is.
+        self.git_existing_label = QLabel()
+        self.git_existing_label.setObjectName("pathPreview")
+        self.git_existing_label.setWordWrap(True)
+        self.git_existing_label.setVisible(False)
+        box.addWidget(self.git_existing_label)
+
         wrapper = QWidget()
         wrapper.setLayout(box)
         layout.addWidget(wrapper)
@@ -471,6 +531,8 @@ class NewProjectView(QWidget):
             self.folders_check.setVisible(False)
 
         self.launch_check.setText(f"Launch {handler.display_name} after create")
+        # The path preview names the .toe for TouchDesigner only.
+        self._update_preview()
 
         # Re-enable Create if switching away from TD with no install.
         if self._app_settings is not None and not self._installs:
@@ -723,25 +785,122 @@ class NewProjectView(QWidget):
     def _browse_folder(self) -> None:
         current = self.folder_edit.text().strip()
         start = current if current and Path(current).is_dir() else str(Path.home())
-        chosen = QFileDialog.getExistingDirectory(
-            self, "Choose parent folder", start
+        title = (
+            "Choose the folder to set the project up in"
+            if self._location == _LOCATION_EXISTING
+            else "Choose parent folder"
         )
+        chosen = QFileDialog.getExistingDirectory(self, title, start)
         if chosen:
             self.folder_edit.setText(chosen)
 
+    # --- Location (new folder vs existing folder) ---
+
+    def _set_location(self, location: str) -> None:
+        """Switch the location without stashing the outgoing folder text."""
+        idx = self.location_combo.findData(location)
+        self.location_combo.blockSignals(True)
+        self.location_combo.setCurrentIndex(max(idx, 0))
+        self.location_combo.blockSignals(False)
+        self._location = location
+        self._apply_location()
+
+    def _on_location_changed(self) -> None:
+        # Keep what was typed for the location we're leaving.
+        self._folder_texts[self._location] = self.folder_edit.text()
+        self._location = self.location_combo.currentData() or _LOCATION_NEW
+        self._apply_location()
+
+    def _apply_location(self) -> None:
+        existing = self._location == _LOCATION_EXISTING
+        self.folder_label.setText("Folder:" if existing else "Parent folder:")
+        self.folder_edit.setPlaceholderText(
+            "Choose the folder to set the project up in..."
+            if existing
+            else "Choose parent folder..."
+        )
+        # Fires _on_folder_changed → preview + git controls. Setting the
+        # same text emits nothing, so refresh explicitly as well.
+        self.folder_edit.setText(self._folder_texts.get(self._location, ""))
+        self._on_folder_changed()
+
+    def _on_folder_changed(self) -> None:
+        text = self.folder_edit.text().strip()
+        if self._location == _LOCATION_EXISTING and text:
+            folder = Path(text)
+            self._existing_info = create.inspect_existing_folder(folder)
+            # Name the project after its folder unless the user typed a
+            # name of their own.
+            current = self.name_edit.text().strip()
+            if folder.name and (not current or current == self._auto_name):
+                self._auto_name = folder.name
+                self.name_edit.setText(folder.name)
+        else:
+            self._existing_info = None
+        self._update_preview()
+        self._update_git_subfields()
+
+    def _existing_has_git(self) -> bool:
+        info = self._existing_info
+        return (
+            self._location == _LOCATION_EXISTING
+            and info is not None
+            and info.exists
+            and info.has_git
+        )
+
     def _update_preview(self) -> None:
         name = self.name_edit.text().strip() or "MyProject"
-        parent = self.folder_edit.text().strip()
-        if not parent:
+        folder_text = self.folder_edit.text().strip()
+        kind_name = self.kind_combo.currentData() or kinds.default_kind()
+        is_td = kind_name == kinds.default_kind()
+
+        if self._location == _LOCATION_EXISTING:
+            self.preview_label.setText(
+                self._existing_preview(folder_text, name, is_td)
+            )
+            return
+
+        if not folder_text:
             self.preview_label.setText("Pick a parent folder to see the full path.")
             return
-        kind_name = self.kind_combo.currentData() or kinds.default_kind()
-        if kind_name == kinds.default_kind():
-            full = Path(parent) / name / f"{name}.toe"
+        if is_td:
+            full = Path(folder_text) / name / f"{name}.toe"
             self.preview_label.setText(f"Will create: {full}")
         else:
-            full = Path(parent) / name
+            full = Path(folder_text) / name
             self.preview_label.setText(f"Will create: {full}/alpacka.yml")
+
+    def _existing_preview(self, folder_text: str, name: str, is_td: bool) -> str:
+        if not folder_text:
+            return "Pick the folder to set the project up in, such as a repo you just cloned."
+        info = self._existing_info
+        folder = Path(folder_text)
+        if info is None or not info.exists:
+            return "⚠ That folder doesn't exist."
+        if info.is_project:
+            return (
+                "⚠ This folder is already an ALPACKA project. "
+                "Use Add Existing to bring it into the library."
+            )
+        if is_td:
+            lines = [f"Will create: {folder / f'{name}.toe'}"]
+        else:
+            lines = [f"Will create: {folder / 'alpacka.yml'}"]
+        if info.has_git:
+            repo = "Keeps the folder's git repository"
+            if info.origin_url:
+                repo += f" (origin: {info.origin_url})"
+            lines.append(repo + ".")
+        if info.other_entries:
+            shown = ", ".join(info.other_entries[:_PREVIEW_ENTRY_LIMIT])
+            extra = len(info.other_entries) - _PREVIEW_ENTRY_LIMIT
+            if extra > 0:
+                shown += f" and {extra} more"
+            lines.append(
+                f"⚠ Already holds {shown}. Nothing in the folder is overwritten."
+            )
+        return "\n".join(lines)
 
     def _on_edit_tags(self) -> None:
         result = TagPickerDialog.pick(self, self.tag_bar.tags())
@@ -749,6 +908,18 @@ class NewProjectView(QWidget):
             self.tag_bar.set_tags(result)
 
     def _update_git_subfields(self) -> None:
+        # An existing folder that's already a repo keeps its own git setup,
+        # so the init / remote controls give way to a note saying so.
+        existing_git = self._existing_has_git()
+        self.git_check.setVisible(not existing_git)
+        self.git_remote_row.setVisible(not existing_git)
+        self.git_existing_label.setVisible(existing_git)
+        if existing_git:
+            info = self._existing_info
+            note = "Uses the folder's own git repository"
+            if info is not None and info.origin_url:
+                note += f" (origin: {info.origin_url})"
+            self.git_existing_label.setText(note + ". ALPACKA doesn't change it.")
         enabled = self.git_check.isChecked()
         self.git_remote_row.setEnabled(enabled)
         self.git_remote_edit.setEnabled(enabled)
@@ -763,11 +934,17 @@ class NewProjectView(QWidget):
         tmpl = self.template_combo.currentData()
         kind_name = self.kind_combo.currentData() or kinds.default_kind()
 
+        existing = self._location == _LOCATION_EXISTING
+
         if not name:
             frameless.warning(self, "Missing field", "Project name is required.")
             return
         if not parent:
-            frameless.warning(self, "Missing field", "Parent folder is required.")
+            frameless.warning(
+                self,
+                "Missing field",
+                "Folder is required." if existing else "Parent folder is required.",
+            )
             return
         if kind_name == kinds.default_kind():
             if tmpl is None:
@@ -791,13 +968,19 @@ class NewProjectView(QWidget):
             td_version = ""
             td_major = ""
 
+        if existing and not self._confirm_existing_folder(Path(parent)):
+            return
+
         tags = self.tag_bar.tags()
 
         scaffold_values, runtime_values = self._read_variable_values()
 
         opts = create.CreateOptions(
             name=name,
-            parent_folder=Path(parent),
+            # For an existing folder the engine works in `existing_folder`
+            # and ignores the parent; pass its real parent anyway.
+            parent_folder=Path(parent).parent if existing else Path(parent),
+            existing_folder=Path(parent) if existing else None,
             template_name=tmpl.name if tmpl is not None else "",
             kind=kind_name,
             td_version=td_version,
@@ -833,6 +1016,28 @@ class NewProjectView(QWidget):
             return
 
         self.created.emit(result)
+
+    def _confirm_existing_folder(self, folder: Path) -> bool:
+        """Ask before setting a project up in a folder with more than repo
+        boilerplate in it. Folders that can't be used at all (missing,
+        already a project) fall through to the engine's own error."""
+        info = create.inspect_existing_folder(folder)
+        if not info.exists or info.is_project or not info.other_entries:
+            return True
+        shown = "\n".join(f"  • {n}" for n in info.other_entries[:10])
+        extra = len(info.other_entries) - 10
+        if extra > 0:
+            shown += f"\n  • and {extra} more"
+        return frameless.question(
+            self,
+            "Folder isn't empty",
+            f"{folder} already holds:\n\n{shown}\n\n"
+            "ALPACKA adds the project around these and doesn't overwrite "
+            "any of them. Template files with the same names are skipped.\n\n"
+            "Set the project up here anyway?",
+            yes="Set Up Here",
+            no="Cancel",
+        )
 
     def _on_cancel(self) -> None:
         self.cancelled.emit()

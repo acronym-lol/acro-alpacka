@@ -27,7 +27,8 @@ acro-alpacka/
 │   ├── template_apply.py        # template.yml loader + action runner
 │   ├── template_scaffold.py     # post-create scaffold subprocess runner
 │   ├── universal_bootstrap.py   # minimal folder/.gitignore setup for every new project
-│   ├── create.py                # new-project creation pipeline
+│   ├── gitignore.py             # merge missing patterns into an existing .gitignore
+│   ├── create.py                # new-project creation pipeline (new or existing folder)
 │   ├── add_existing.py          # import flow for existing folders
 │   ├── launch.py                # kind-dispatched launch + dependency spawning + version-mismatch
 │   ├── launch_runner.py         # subprocess runners per output_mode (silent/console/inline)
@@ -93,7 +94,9 @@ library.py         → db, process_tracker, project
 create.py          → library, project, template_apply, templates, universal_bootstrap
 process_tracker.py → db, kinds, psutil
 kinds/*            → base only (one handler per file; no cross-kind imports)
-template_apply.py  → PyYAML + fs (stands alone)
+template_apply.py  → gitignore, PyYAML + fs
+universal_bootstrap.py → gitignore, kinds
+gitignore.py       → fsutil (stands alone)
 td_prefs.py        → paths + stdlib (stands alone, Qt-free)
 db.py / paths.py / settings.py → stdlib + minor PySide
 ```

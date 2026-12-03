@@ -67,16 +67,34 @@ If `ACRO_TD_CORE` is unset, the `acro-td-core` built-in shows a "source missing"
 
 1. Click **New Project** in the top bar.
 2. Pick a kind (TouchDesigner, Python, NodeJS, Docker-Compose, Shell, Executable, Generic). Each kind exposes its own setup fields below.
-3. Give it a name, choose a parent folder, pick a template (TD only — other kinds skip straight to scaffolding).
+3. Give it a name, choose where it goes (see [Start a project in a folder you already have](#start-a-project-in-a-folder-you-already-have)), and pick a template (TD only — other kinds skip straight to scaffolding).
 4. For TD: pick a version (pre-filled with your default install). For Python/NodeJS: optionally toggle "Install dependencies after create" to run the kind's install steps (pip / npm) once the folder is scaffolded.
 5. Optional fields: description, comma-separated tags, init git, README, remote URL, launch immediately.
 6. Click **Create**.
 
 ALPACKA creates the project folder, runs universal bootstrap (per-kind folder set + baseline `.gitignore`), copies the template (TD: a `.toe`; other kinds: any files declared in the template's `template.yml`), writes a fresh `alpacka.yml`, runs any scaffold + install steps the kind contributes, then optionally launches.
 
+### Start a project in a folder you already have
+
+A common flow is to create an empty repo on GitHub, clone it, then start the project inside the clone. Set **Location** to **Existing folder** and pick the clone. The name fills in from the folder name, and you can change it.
+
+What ALPACKA does differently in an existing folder:
+
+- **Nothing that was there is overwritten.** This covers the README, LICENSE and anything else the folder held, even when a template marks a file `overwrite: true`.
+- **The `.gitignore` is merged, not replaced.** The folder's own lines stay as they are. The baseline and template patterns it lacks are added in one block at the end, under `# Added by ALPACKA`.
+- **The git repo is left alone.** If the folder is already a repo, ALPACKA doesn't run `git init` or add a remote, and the form shows the repo's `origin` instead of those options. A folder with no repo gets the usual git options.
+- **A failed create removes only what ALPACKA added.** The folder, its `.git` and your files stay, and the `.gitignore` is put back as it was.
+
+ALPACKA refuses a folder that's already an ALPACKA project (it has an `alpacka.yml`) or that's already in the library. For TouchDesigner, it also refuses a folder that already holds a `<name>.toe`. If the folder holds more than repo boilerplate (`.git`, `.github`, `.gitignore`, `.gitattributes`, README, LICENSE), ALPACKA lists those files and asks before going ahead.
+
+> [!NOTE]
+> Templates that scaffold with an external tool (Next.js, Vite, Electron, SvelteKit) run it inside the folder. Each tool has its own rules about folders that aren't empty, so one may stop and ask, or refuse. If it fails, the create is undone as described above.
+
 ## Add an existing project
 
 Click **Add Existing** → pick the folder. ALPACKA detects the project kind from on-disk signals (`pyproject.toml`/`requirements.txt` → python, `package.json` → nodejs, `docker-compose.yml` → docker-compose, `*.toe` → touchdesigner, …), writes or updates `alpacka.yml`, and registers the project in the library.
+
+If the folder holds nothing but repo boilerplate (a fresh clone of an empty repo), there's nothing to import yet. The dialog shows **Start a New Project Here...**, which opens New Project with **Existing folder** and that folder already filled in.
 
 ## Customizing a project
 
