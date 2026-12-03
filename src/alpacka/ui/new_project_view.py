@@ -25,10 +25,12 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSpinBox,
     QTextEdit,
@@ -241,33 +243,7 @@ class NewProjectView(QWidget):
         self.name_edit.textChanged.connect(self._update_preview)
         form.addRow("Name:", self.name_edit)
 
-        self.location_combo = QComboBox()
-        self.location_combo.setMinimumWidth(280)
-        self.location_combo.addItem("New folder inside a parent folder", _LOCATION_NEW)
-        self.location_combo.addItem(
-            "Existing folder (e.g. a repo you just cloned)", _LOCATION_EXISTING
-        )
-        self.location_combo.currentIndexChanged.connect(self._on_location_changed)
-        form.addRow("Location:", self.location_combo)
-
-        folder_row = QWidget()
-        folder_layout = QHBoxLayout(folder_row)
-        folder_layout.setContentsMargins(0, 0, 0, 0)
-        folder_layout.setSpacing(6)
-        self.folder_edit = QLineEdit()
-        self.folder_edit.setPlaceholderText("Choose parent folder...")
-        self.folder_edit.textChanged.connect(self._on_folder_changed)
-        folder_layout.addWidget(self.folder_edit, stretch=1)
-        browse = QPushButton("Browse...")
-        browse.clicked.connect(self._browse_folder)
-        folder_layout.addWidget(browse)
-        self.folder_label = QLabel("Parent folder:")
-        form.addRow(self.folder_label, folder_row)
-
-        self.preview_label = QLabel()
-        self.preview_label.setObjectName("pathPreview")
-        self.preview_label.setWordWrap(True)
-        form.addRow("", self.preview_label)
+        form.addRow("Location:", self._build_location_panel())
 
         self.kind_combo = QComboBox()
         self.kind_combo.setMinimumWidth(280)
@@ -304,6 +280,61 @@ class NewProjectView(QWidget):
         wrapper = QWidget()
         wrapper.setLayout(form)
         layout.addWidget(wrapper)
+
+    def _build_location_panel(self) -> QFrame:
+        """New-vs-existing folder choice, boxed together with the folder
+        field and path preview it controls, so it's clear the radios
+        change what that field means."""
+        panel = QFrame()
+        panel.setObjectName("locationPanel")
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(12, 10, 12, 10)
+        box.setSpacing(10)
+
+        radios = QHBoxLayout()
+        radios.setContentsMargins(0, 0, 0, 0)
+        radios.setSpacing(24)
+        self.location_new_radio = QRadioButton("Create a new folder")
+        self.location_existing_radio = QRadioButton(
+            "Use an existing folder (e.g. a repo you just cloned)"
+        )
+        self.location_new_radio.setChecked(True)
+        self._location_radios = {
+            _LOCATION_NEW: self.location_new_radio,
+            _LOCATION_EXISTING: self.location_existing_radio,
+        }
+        for location, radio in self._location_radios.items():
+            radio.toggled.connect(
+                lambda checked, loc=location: checked and self._on_location_changed(loc)
+            )
+            radios.addWidget(radio)
+        radios.addStretch(1)
+        box.addLayout(radios)
+
+        folder_row = QHBoxLayout()
+        folder_row.setContentsMargins(0, 0, 0, 0)
+        folder_row.setSpacing(6)
+        self.folder_label = QLabel("Parent folder:")
+        folder_row.addWidget(self.folder_label)
+        self.folder_edit = QLineEdit()
+        self.folder_edit.setPlaceholderText("Choose parent folder...")
+        self.folder_edit.textChanged.connect(self._on_folder_changed)
+        folder_row.addWidget(self.folder_edit, stretch=1)
+        browse = QPushButton("Browse...")
+        browse.clicked.connect(self._browse_folder)
+        folder_row.addWidget(browse)
+        box.addLayout(folder_row)
+
+        self.preview_label = QLabel()
+        self.preview_label.setObjectName("pathPreview")
+        self.preview_label.setWordWrap(True)
+        # Hug the folder row; any spare height the form hands a wrapped
+        # label goes below the text, not above it.
+        self.preview_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+        )
+        box.addWidget(self.preview_label)
+        return panel
 
     def _build_variables_section(self, layout: QVBoxLayout) -> None:
         # Rebuilt every time the template changes (see _rebuild_variables).
@@ -798,17 +829,21 @@ class NewProjectView(QWidget):
 
     def _set_location(self, location: str) -> None:
         """Switch the location without stashing the outgoing folder text."""
-        idx = self.location_combo.findData(location)
-        self.location_combo.blockSignals(True)
-        self.location_combo.setCurrentIndex(max(idx, 0))
-        self.location_combo.blockSignals(False)
+        radio = self._location_radios.get(location, self.location_new_radio)
+        for r in self._location_radios.values():
+            r.blockSignals(True)
+        radio.setChecked(True)
+        for r in self._location_radios.values():
+            r.blockSignals(False)
         self._location = location
         self._apply_location()
 
-    def _on_location_changed(self) -> None:
+    def _on_location_changed(self, location: str) -> None:
+        if location == self._location:
+            return
         # Keep what was typed for the location we're leaving.
         self._folder_texts[self._location] = self.folder_edit.text()
-        self._location = self.location_combo.currentData() or _LOCATION_NEW
+        self._location = location
         self._apply_location()
 
     def _apply_location(self) -> None:
